@@ -167,6 +167,20 @@ var _ = Describe("classifyBufferPods", func() {
 })
 
 var _ = Describe("computeProvisioningCondition", func() {
+	It("should return False/Infeasible when every virtual pod failed and the buffer is cached as infeasible", func() {
+		cb := test.ReadyBuffer("web", 3)
+		cond := computeProvisioningCondition(cb, &bufferProvisioningStatus{failed: 3, infeasible: true, desiredReplicas: 3})
+		Expect(cond).ToNot(BeNil())
+		Expect(cond.Reason).To(Equal("Infeasible"))
+	})
+	It("should not return Infeasible when some virtual pods were placed, even if the buffer is cached as infeasible", func() {
+		cb := test.ReadyBuffer("web", 3)
+		cond := computeProvisioningCondition(cb, &bufferProvisioningStatus{failed: 1, requiresNewClaim: 2, infeasible: true, desiredReplicas: 3})
+		Expect(cond).ToNot(BeNil())
+		Expect(cond.Reason).To(Equal("RequiresNewCapacity"))
+		cond = computeProvisioningCondition(cb, &bufferProvisioningStatus{failed: 1, existing: 2, infeasible: true, desiredReplicas: 3})
+		Expect(cond.Reason).To(Equal("RequiresNewCapacity"))
+	})
 	It("should return True/FitsExistingCapacity when all pods fit", func() {
 		cb := test.ReadyBuffer("web", 3)
 		cond := computeProvisioningCondition(cb, &bufferProvisioningStatus{existing: 3, desiredReplicas: 3})

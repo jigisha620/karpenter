@@ -92,7 +92,10 @@ func NewTopology(
 		t.excludedPods.Insert(string(p.UID))
 	}
 
-	errs := t.updateInverseAffinities(ctx)
+	var errs error
+	if !option.Resolve(opts...).assumeAvailability {
+		errs = t.updateInverseAffinities(ctx)
+	}
 	for i := range pods {
 		errs = multierr.Append(errs, t.Update(ctx, pods[i]))
 	}

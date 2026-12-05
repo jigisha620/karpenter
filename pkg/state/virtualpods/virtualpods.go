@@ -35,6 +35,9 @@ type Cache struct {
 	// capacityBufferToPods maps a CapacityBuffer's namespace/name -> to a list of
 	// virtual pods corresponding to that CapacityBuffer
 	capacityBufferToPods map[types.NamespacedName][]*corev1.Pod
+	// infeasible holds, for buffers whose pods can't be launched even if every Compatible offering were Available, the
+	// fingerprint of the NodePools and NodeClasses the check ran against
+	infeasible map[types.NamespacedName]string
 	// mutex guards capacityBufferToPods and warmed
 	mutex sync.Mutex
 	// warmed signals that capacityBufferToPods has been populated from the kube api state
@@ -45,6 +48,7 @@ func NewVirtualPodCache(kubeClient client.Client) *Cache {
 	return &Cache{
 		kubeClient:           kubeClient,
 		capacityBufferToPods: map[types.NamespacedName][]*corev1.Pod{},
+		infeasible:           map[types.NamespacedName]string{},
 	}
 }
 
@@ -67,6 +71,24 @@ func (v *Cache) RemoveEntry(key types.NamespacedName) {
 	v.mutex.Lock()
 	defer v.mutex.Unlock()
 	delete(v.capacityBufferToPods, key)
+	delete(v.infeasible, key)
+}
+
+func (v *Cache) SetInfeasible(key types.NamespacedName, infeasible bool, fingerprint string) {
+	v.mutex.Lock()
+	defer v.mutex.Unlock()
+	if infeasible {
+		v.infeasible[key] = fingerprint
+	} else {
+		delete(v.infeasible, key)
+	}
+}
+
+func (v *Cache) IsInfeasible(key types.NamespacedName, fingerprint string) bool {
+	v.mutex.Lock()
+	defer v.mutex.Unlock()
+	fp, ok := v.infeasible[key]
+	return ok && fp == fingerprint
 }
 
 // hydrateCache performs the one-time lazy hydration of the cache. The caller

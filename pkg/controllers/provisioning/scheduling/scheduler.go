@@ -102,6 +102,7 @@ type options struct {
 	// disruption candidate will free when it is terminated. Used by the terminate-first "would the pods fit once the
 	// slot is freed?" pass.
 	creditReservationCapacity map[string]int
+	assumeAvailability        bool
 }
 
 type Options = option.Function[options]
@@ -141,6 +142,13 @@ var IsConsolidationSimulation = func(opts *options) {
 	opts.enforceConsolidateAfter = true
 }
 
+// AssumeAvailability schedules as if every Compatible offering were Available, NodePools had no limits and no existing
+// pod's anti-affinity applied, so a pod that still fails can't be launched until the NodePool, NodeClass or pod changes.
+// It publishes no events.
+var AssumeAvailability = func(opts *options) {
+	opts.assumeAvailability = true
+}
+
 func NewScheduler(
 	ctx context.Context,
 	kubeClient client.Client,
@@ -160,6 +168,31 @@ func NewScheduler(
 ) *Scheduler {
 	resolved := option.Resolve(opts...)
 	minValuesPolicy := resolved.minValuesPolicy
+	if resolved.assumeAvailability {
+		available := map[*cloudprovider.InstanceType]*cloudprovider.InstanceType{}
+		instanceTypes = lo.MapValues(instanceTypes, func(its []*cloudprovider.InstanceType, _ string) []*cloudprovider.InstanceType {
+			return lo.Map(its, func(it *cloudprovider.InstanceType, _ int) *cloudprovider.InstanceType {
+				if _, ok := available[it]; !ok {
+					available[it] = &cloudprovider.InstanceType{
+						Name:         it.Name,
+						Requirements: it.Requirements,
+						Offerings: lo.Map(it.Offerings, func(o *cloudprovider.Offering, _ int) *cloudprovider.Offering {
+							offering := *o
+							offering.Available = offering.Compatible
+							offering.ReservationCapacity = max(offering.ReservationCapacity, 1)
+							return &offering
+						}),
+						Capacity:               it.Capacity,
+						VolumeAttachmentLimits: it.VolumeAttachmentLimits,
+						DynamicResources:       it.DynamicResources,
+						AttributeBindings:      it.AttributeBindings,
+						Overhead:               it.Overhead,
+					}
+				}
+				return available[it]
+			})
+		})
+	}
 
 	// Seed the reservation manager, then credit back any slots the caller expects a disruption candidate to free on
 	// termination (terminate-first "would the pods fit once freed?" pass).
@@ -185,6 +218,9 @@ func NewScheduler(
 		nct := NewNodeClaimTemplate(np)
 		nct.InstanceTypeOptions, _, err = filterInstanceTypesByRequirements(instanceTypes[np.Name], nct.Requirements, &corev1.Pod{}, corev1.ResourceList{}, []DaemonOverheadGroup{{InstanceTypes: instanceTypes[np.Name], HostPortUsage: scheduling.NewHostPortUsage()}}, corev1.ResourceList{}, minValuesPolicy == karpopts.MinValuesPolicyBestEffort)
 		if len(nct.InstanceTypeOptions) == 0 {
+			if resolved.assumeAvailability {
+				return nil, false
+			}
 			if instanceTypeFilterErr, ok := lo.ErrorsAs[InstanceTypeFilterError](err); ok && instanceTypeFilterErr.minValuesIncompatibleErr != nil {
 				recorder.Publish(NoCompatibleInstanceTypes(np, true))
 				log.FromContext(ctx).WithValues("NodePool", klog.KObj(np)).Info("skipping, nodepool requirements filtered out all instance types", "minValuesIncompatibleErr", instanceTypeFilterErr.minValuesIncompatibleErr)
@@ -207,7 +243,7 @@ func NewScheduler(
 		volumeReqsByPod:      volumeReqsByPod,          // Volume requirements per pod
 		recorder:             recorder,
 		preferences:          &Preferences{ToleratePreferNoSchedule: toleratePreferNoSchedule},
-		remainingResources: lo.SliceToMap(nodePools, func(np *v1.NodePool) (string, corev1.ResourceList) {
+		remainingResources: lo.SliceToMap(lo.Ternary(resolved.assumeAvailability, nil, nodePools), func(np *v1.NodePool) (string, corev1.ResourceList) {
 			return np.Name, corev1.ResourceList(np.Spec.Limits)
 		}),
 		clock:                     clock,

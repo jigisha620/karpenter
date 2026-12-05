@@ -19,6 +19,11 @@ package provisioning
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/awslabs/operatorpkg/status"
+	"k8s.io/apimachinery/pkg/api/errors"
 
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -26,7 +31,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	autoscalingv1beta1 "sigs.k8s.io/karpenter/pkg/apis/autoscaling/v1beta1"
+	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	scheduler "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
+	nodepoolutils "sigs.k8s.io/karpenter/pkg/utils/nodepool"
 )
 
 // filterVirtualPodErrors returns a copy of the map with virtual buffer pods removed.
@@ -85,6 +92,7 @@ type bufferProvisioningStatus struct {
 	existing         int
 	requiresNewClaim int
 	failed           int
+	infeasible       bool
 	desiredReplicas  int
 }
 
@@ -105,6 +113,15 @@ func (p *Provisioner) updateBufferProvisioningStatus(ctx context.Context, result
 	}
 
 	summary := classifyBufferPods(results, byKey)
+	fingerprint, err := p.NodePoolsFingerprint(ctx)
+	if err != nil {
+		return err
+	}
+	for key, cb := range byKey {
+		if s, ok := summary[key]; ok {
+			s.infeasible = p.virtualPodCache.IsInfeasible(client.ObjectKeyFromObject(cb), fingerprint)
+		}
+	}
 
 	var errs []error
 	for key, cb := range byKey {
@@ -169,6 +186,16 @@ func computeProvisioningCondition(cb *autoscalingv1beta1.CapacityBuffer, s *buff
 		// Buffer ready but no virtual pods observed in results — nothing ran in
 		// this scheduling cycle (e.g. results empty). Leave condition unchanged.
 		return nil
+	}
+	if s.infeasible && s.failed > 0 && s.existing == 0 && s.requiresNewClaim == 0 {
+		return &metav1.Condition{
+			Type:               autoscalingv1beta1.ProvisioningCondition,
+			Status:             metav1.ConditionFalse,
+			Reason:             "Infeasible",
+			Message:            fmt.Sprintf("%d/%d virtual pods are infeasible: no NodePool can launch a node for them", s.failed, s.desiredReplicas),
+			ObservedGeneration: cb.Generation,
+			LastTransitionTime: now,
+		}
 	}
 	if s.requiresNewClaim > 0 || s.failed > 0 {
 		return &metav1.Condition{
@@ -261,4 +288,28 @@ func ensureStatus(key string, buffers map[string]*autoscalingv1beta1.CapacityBuf
 		out[key] = s
 	}
 	return s
+}
+
+// NodePoolsFingerprint identifies the NodePools and NodeClasses, at their current generations and readiness, that an
+// infeasibility result was computed against.
+func (p *Provisioner) NodePoolsFingerprint(ctx context.Context) (string, error) {
+	nodePools, err := nodepoolutils.ListManaged(ctx, p.kubeClient, p.cloudProvider)
+	if err != nil {
+		return "", fmt.Errorf("listing nodepools, %w", err)
+	}
+	slices.SortFunc(nodePools, func(a, b *v1.NodePool) int { return strings.Compare(a.Name, b.Name) })
+	var parts []string
+	for _, np := range nodePools {
+		if !np.DeletionTimestamp.IsZero() {
+			continue
+		}
+		nodeClassGeneration := int64(-1)
+		if nodeClass, err := nodepoolutils.GetNodeClass(ctx, p.kubeClient, np, p.cloudProvider); err == nil && nodeClass != nil {
+			nodeClassGeneration = nodeClass.GetGeneration()
+		} else if err != nil && !errors.IsNotFound(err) {
+			return "", fmt.Errorf("getting nodeclass, %w", err)
+		}
+		parts = append(parts, fmt.Sprintf("%s/%s/%d/%t/%d", np.Name, np.UID, np.Generation, np.StatusConditions().IsTrue(status.ConditionReady), nodeClassGeneration))
+	}
+	return strings.Join(parts, ","), nil
 }

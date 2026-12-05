@@ -18,6 +18,7 @@ package capacitybuffer
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -28,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -36,6 +38,9 @@ import (
 
 	"sigs.k8s.io/karpenter/pkg/apis"
 	autoscalingv1beta1 "sigs.k8s.io/karpenter/pkg/apis/autoscaling/v1beta1"
+	"sigs.k8s.io/karpenter/pkg/cloudprovider"
+	scheduler "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
+	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 	testv1alpha1 "sigs.k8s.io/karpenter/pkg/test/v1alpha1"
@@ -877,4 +882,14 @@ func (f *fakeTrigger) Trigger(uid types.UID) {
 
 func (f *fakeTrigger) TriggerReconcile() {
 	f.reconcileCalls++
+}
+
+func (f *fakeTrigger) CloudProvider() cloudprovider.CloudProvider { return nil }
+
+func (f *fakeTrigger) NodePoolsFingerprint(context.Context) (string, error) {
+	return "", fmt.Errorf("not supported by fakeTrigger")
+}
+
+func (f *fakeTrigger) NewScheduler(context.Context, []*v1.Pod, []*state.StateNode, sets.Set[types.UID], ...scheduler.Options) (*scheduler.Scheduler, error) {
+	return nil, fmt.Errorf("not supported by fakeTrigger")
 }
